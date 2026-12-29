@@ -7,8 +7,6 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.media.AudioManager
-import android.media.ToneGenerator
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -40,12 +38,10 @@ class WakeWordService : Service(), TextToSpeech.OnInitListener {
     private var languageIndex = 0
     private val recognitionLanguages = listOf("hi-IN", "gu-IN", "en-IN")
     private var wakeLock: PowerManager.WakeLock? = null
-    private var chime: ToneGenerator? = null
 
     override fun onCreate() {
         super.onCreate()
         tts = TextToSpeech(this, this)
-        chime = ToneGenerator(AudioManager.STREAM_NOTIFICATION, 72)
         createChannel()
     }
 
@@ -124,7 +120,7 @@ class WakeWordService : Service(), TextToSpeech.OnInitListener {
         val builder = if (Build.VERSION.SDK_INT >= 26) Notification.Builder(this, CHANNEL) else Notification.Builder(this)
         return builder.setSmallIcon(android.R.drawable.ic_btn_speak_now)
             .setContentTitle("MIKASHA सक्रिय है")
-            .setContentText("“MIKASHA” कहें, फिर आदेश बोलें")
+            .setContentText("सिर्फ “MIKASHA” कहें, फिर अपना आदेश बोलें")
             .setContentIntent(open)
             .setOngoing(true)
             .build()
@@ -132,12 +128,6 @@ class WakeWordService : Service(), TextToSpeech.OnInitListener {
 
     private fun speak(text: String) {
         if (ttsReady) tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "mikasha_voice")
-    }
-
-    private fun playWakeChime() {
-        try {
-            chime?.startTone(ToneGenerator.TONE_PROP_ACK, 260)
-        } catch (_: Exception) { }
     }
 
     private fun scheduleListen(delay: Long = 500) {
@@ -220,7 +210,6 @@ class WakeWordService : Service(), TextToSpeech.OnInitListener {
         )
         if (wakeWords.any { phrase.contains(clean(it)) }) {
             waitingForCommand = true
-            playWakeChime()
             scheduleListen(500)
         } else {
             scheduleListen(350)
@@ -324,7 +313,6 @@ class WakeWordService : Service(), TextToSpeech.OnInitListener {
         recognizer?.destroy()
         tts?.stop()
         tts?.shutdown()
-        chime?.release()
         if (wakeLock?.isHeld == true) wakeLock?.release()
         super.onDestroy()
     }
