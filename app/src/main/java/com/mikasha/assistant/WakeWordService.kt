@@ -136,8 +136,7 @@ class WakeWordService : Service(), TextToSpeech.OnInitListener {
 
     private fun playWakeChime() {
         try {
-            chime?.startTone(ToneGenerator.TONE_PROP_BEEP2, 110)
-            handler.postDelayed({ chime?.startTone(ToneGenerator.TONE_PROP_BEEP2, 110) }, 190)
+            chime?.startTone(ToneGenerator.TONE_PROP_ACK, 260)
         } catch (_: Exception) { }
     }
 
