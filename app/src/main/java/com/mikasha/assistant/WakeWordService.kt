@@ -20,6 +20,7 @@ import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
+import android.speech.tts.UtteranceProgressListener
 import java.util.Locale
 
 class WakeWordService : Service(), TextToSpeech.OnInitListener {
@@ -29,18 +30,21 @@ class WakeWordService : Service(), TextToSpeech.OnInitListener {
         const val EXTRA_LANGUAGE = "recognition_language"
         private const val CHANNEL = "mikasha_voice"
         private const val NOTIFICATION_ID = 701
+        private const val UTTERANCE_ID = "mikasha_voice"
     }
 
     private val handler = Handler(Looper.getMainLooper())
+    private val listenRunnable = Runnable { listenOnce() }
     private var recognizer: SpeechRecognizer? = null
     private var tts: TextToSpeech? = null
     private var ttsReady = false
     private var active = false
+    private var listening = false
+    private var speaking = false
     private var waitingForCommand = false
     private var language = "hi-IN"
-    private var languageIndex = 0
-    private val recognitionLanguages = listOf("hi-IN", "gu-IN", "en-IN")
     private var wakeLock: PowerManager.WakeLock? = null
+    private var consecutiveErrors = 0
 
     override fun onCreate() {
         super.onCreate()
@@ -50,23 +54,41 @@ class WakeWordService : Service(), TextToSpeech.OnInitListener {
 
     override fun onInit(status: Int) {
         ttsReady = status == TextToSpeech.SUCCESS
-        if (ttsReady) {
-            val preferred = Locale.forLanguageTag(language)
-            val result = tts?.setLanguage(preferred)
-            val voices = tts?.voices.orEmpty()
-            val voice = voices.firstOrNull {
-                it.locale.language == preferred.language &&
-                    (it.name.contains("female", true) || it.name.contains("woman", true)) &&
-                    !it.isNetworkConnectionRequired
-            } ?: voices.firstOrNull {
-                it.locale.language == "en" &&
-                    (it.name.contains("female", true) || it.name.contains("woman", true)) &&
-                    !it.isNetworkConnectionRequired
-            }
-            if (voice != null) tts?.voice = voice
-            tts?.setPitch(0.94f)
-            tts?.setSpeechRate(0.94f)
+        if (!ttsReady) return
+        val preferred = Locale.forLanguageTag(language)
+        val voices = tts?.voices.orEmpty()
+        val voice = voices.firstOrNull {
+            it.locale.language == preferred.language &&
+                (it.name.contains("female", true) || it.name.contains("woman", true)) &&
+                !it.isNetworkConnectionRequired
+        } ?: voices.firstOrNull {
+            it.locale.language == preferred.language && !it.isNetworkConnectionRequired
+        } ?: voices.firstOrNull {
+            it.locale.language == "en" && !it.isNetworkConnectionRequired
         }
+        if (voice != null) tts?.voice = voice
+        tts?.setLanguage(preferred)
+        tts?.setPitch(0.94f)
+        tts?.setSpeechRate(0.94f)
+        tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+            override fun onStart(utteranceId: String?) {
+                handler.post { speaking = true }
+            }
+            override fun onDone(utteranceId: String?) {
+                handler.post {
+                    speaking = false
+                    if (active) scheduleListen(350)
+                }
+            }
+            @Deprecated("Deprecated in Java")
+            override fun onError(utteranceId: String?) {
+                handler.post {
+                    speaking = false
+                    if (active) scheduleListen(350)
+                }
+            }
+        })
+        if (active) scheduleListen(250)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -74,19 +96,21 @@ class WakeWordService : Service(), TextToSpeech.OnInitListener {
             ACTION_STOP -> {
                 active = false
                 handler.removeCallbacksAndMessages(null)
+                listening = false
                 recognizer?.cancel()
+                recognizer?.destroy()
+                recognizer = null
                 stopForeground(true)
                 stopSelf()
                 return START_NOT_STICKY
             }
             ACTION_START, null -> {
                 language = intent?.getStringExtra(EXTRA_LANGUAGE) ?: language
-                languageIndex = recognitionLanguages.indexOf(language).coerceAtLeast(0)
                 startForeground(NOTIFICATION_ID, notification())
                 active = true
                 waitingForCommand = false
                 acquireWakeLock()
-                scheduleListen(900)
+                scheduleListen(700)
             }
         }
         return START_STICKY
@@ -106,8 +130,7 @@ class WakeWordService : Service(), TextToSpeech.OnInitListener {
 
     private fun createChannel() {
         if (Build.VERSION.SDK_INT >= 26) {
-            val manager = getSystemService(NotificationManager::class.java)
-            manager.createNotificationChannel(
+            getSystemService(NotificationManager::class.java).createNotificationChannel(
                 NotificationChannel(CHANNEL, "MIKASHA Voice", NotificationManager.IMPORTANCE_LOW).apply {
                     description = "MIKASHA की लगातार वॉइस वेक सेवा"
                 }
@@ -123,78 +146,118 @@ class WakeWordService : Service(), TextToSpeech.OnInitListener {
         val builder = if (Build.VERSION.SDK_INT >= 26) Notification.Builder(this, CHANNEL) else Notification.Builder(this)
         return builder.setSmallIcon(android.R.drawable.ic_btn_speak_now)
             .setContentTitle("MIKASHA सक्रिय है")
-            .setContentText("सिर्फ “MIKASHA” कहें, फिर अपना आदेश बोलें")
-            .setContentIntent(open)
-            .setOngoing(true)
-            .build()
+            .setContentText("“MIKASHA” कहें, फिर अपना आदेश बोलें")
+            .setContentIntent(open).setOngoing(true).build()
     }
 
     private fun speak(text: String) {
-        if (ttsReady) tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "mikasha_voice")
+        if (!active) return
+        if (ttsReady) {
+            handler.removeCallbacks(listenRunnable)
+            recognizer?.cancel()
+            listening = false
+            speaking = true
+            tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, UTTERANCE_ID)
+        } else {
+            scheduleListen(500)
+        }
     }
 
-    private fun scheduleListen(delay: Long = 500) {
+    private fun scheduleListen(delay: Long = 400) {
         if (!active) return
-        handler.removeCallbacksAndMessages(null)
-        handler.postDelayed({ listenOnce() }, delay)
+        handler.removeCallbacks(listenRunnable)
+        if (speaking) return
+        handler.postDelayed(listenRunnable, delay)
+    }
+
+    private fun ensureRecognizer(): Boolean {
+        if (recognizer != null) return true
+        if (!SpeechRecognizer.isRecognitionAvailable(this)) return false
+        recognizer = if (Build.VERSION.SDK_INT >= 31 && SpeechRecognizer.isOnDeviceRecognitionAvailable(this)) {
+            SpeechRecognizer.createOnDeviceSpeechRecognizer(this)
+        } else {
+            SpeechRecognizer.createSpeechRecognizer(this)
+        }
+        recognizer?.setRecognitionListener(object : RecognitionListener {
+            override fun onReadyForSpeech(params: Bundle?) { listening = true }
+            override fun onBeginningOfSpeech() {}
+            override fun onRmsChanged(rmsdB: Float) {}
+            override fun onBufferReceived(buffer: ByteArray?) {}
+            override fun onEndOfSpeech() { listening = false }
+            override fun onError(error: Int) {
+                listening = false
+                if (!active) return
+                // No-match and timeout are normal during hands-free wake-word waiting.
+                if (error == SpeechRecognizer.ERROR_CLIENT ||
+                    error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY ||
+                    error == SpeechRecognizer.ERROR_SERVER) {
+                    try {
+                        recognizer?.destroy()
+                    } catch (_: Exception) { }
+                    recognizer = null
+                    consecutiveErrors++
+                }
+                if (waitingForCommand && (error == SpeechRecognizer.ERROR_NO_MATCH ||
+                            error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT)) {
+                    waitingForCommand = false
+                }
+                scheduleListen(if (consecutiveErrors > 2) 1200 else 450)
+            }
+            override fun onResults(results: Bundle?) {
+                listening = false
+                if (!active) return
+                consecutiveErrors = 0
+                val phrase = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                    ?.firstOrNull().orEmpty()
+                if (phrase.isBlank()) {
+                    scheduleListen(350)
+                    return
+                }
+                if (waitingForCommand) {
+                    waitingForCommand = false
+                    executeCommand(clean(phrase))
+                } else {
+                    val remainder = wakeWordRemainder(phrase)
+                    if (remainder != null) {
+                        if (remainder.isNotBlank()) executeCommand(remainder)
+                        else {
+                            waitingForCommand = true
+                            scheduleListen(250)
+                        }
+                    } else scheduleListen(250)
+                }
+            }
+            override fun onPartialResults(partialResults: Bundle?) {}
+            override fun onEvent(eventType: Int, params: Bundle?) {}
+        })
+        return recognizer != null
     }
 
     private fun listenOnce() {
-        if (!active) return
-        if (!SpeechRecognizer.isRecognitionAvailable(this)) {
-            scheduleListen(3000)
+        if (!active || speaking || listening) return
+        if (!ensureRecognizer()) {
+            scheduleListen(1800)
             return
         }
         try {
-            recognizer?.destroy()
-            recognizer = SpeechRecognizer.createSpeechRecognizer(this)
-            recognizer?.setRecognitionListener(object : RecognitionListener {
-                override fun onReadyForSpeech(params: Bundle?) {}
-                override fun onBeginningOfSpeech() {}
-                override fun onRmsChanged(rmsdB: Float) {}
-                override fun onBufferReceived(buffer: ByteArray?) {}
-                override fun onEndOfSpeech() {}
-                override fun onError(error: Int) {
-                    if (active) {
-                        if (waitingForCommand) {
-                            waitingForCommand = false
-                            speak("आदेश सुनाई नहीं दिया। फिर से MIKASHA कहें।")
-                        }
-                        languageIndex = (languageIndex + 1) % recognitionLanguages.size
-                        scheduleListen(650)
-                    }
-                }
-                override fun onResults(results: Bundle?) {
-                    if (!active) return
-                    val phrase = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull().orEmpty()
-                    if (phrase.isNotBlank()) {
-                        if (waitingForCommand) {
-                            waitingForCommand = false
-                            executeCommand(clean(phrase))
-                            scheduleListen(1000)
-                        } else {
-                            detectWakeWord(phrase)
-                        }
-                    } else {
-                        scheduleListen(500)
-                    }
-                }
-                override fun onPartialResults(partialResults: Bundle?) {}
-                override fun onEvent(eventType: Int, params: Bundle?) {}
-            })
-            val selectedLanguage = recognitionLanguages[languageIndex]
             val request = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-                putExtra(RecognizerIntent.EXTRA_LANGUAGE, selectedLanguage)
-                putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, selectedLanguage)
-                putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 4)
-                putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, false)
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE, language)
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, language)
+                putExtra(RecognizerIntent.EXTRA_ONLY_RETURN_LANGUAGE_PREFERENCE, false)
+                putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 5)
+                putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+                putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, false)
                 putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, packageName)
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1200L)
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 800L)
             }
             recognizer?.startListening(request)
         } catch (_: Exception) {
-            languageIndex = (languageIndex + 1) % recognitionLanguages.size
-            scheduleListen(1200)
+            listening = false
+            try { recognizer?.destroy() } catch (_: Exception) { }
+            recognizer = null
+            scheduleListen(1000)
         }
     }
 
@@ -203,66 +266,60 @@ class WakeWordService : Service(), TextToSpeech.OnInitListener {
             .replace(Regex("[^\\p{L}\\p{M}\\p{N} ]"), " ")
             .replace(Regex("\\s+"), " ").trim()
 
-    private fun detectWakeWord(raw: String) {
+    // Returns text spoken after the wake word, allowing “MIKASHA, open WhatsApp” in one turn.
+    private fun wakeWordRemainder(raw: String): String? {
         val phrase = clean(raw)
         val wakeWords = listOf(
             "hey mikasha", "hello mikasha", "ok mikasha", "okay mikasha", "hey mikasa",
             "हे मिकाशा", "हेलो मिकाशा", "ओके मिकाशा", "मिकाशा", "मिका शा",
             "હે મિકાશા", "હેલો મિકાશા", "ઓકે મિકાશા", "મિકાશા", "મિકાસા",
             "mikasha", "mikasa"
-        )
-        if (wakeWords.any { phrase.contains(clean(it)) }) {
-            waitingForCommand = true
-            scheduleListen(500)
-        } else {
-            scheduleListen(350)
-        }
+        ).map { clean(it) }.sortedByDescending { it.length }
+        val found = wakeWords.firstOrNull { phrase.contains(it) } ?: return null
+        val index = phrase.indexOf(found)
+        return phrase.substring(index + found.length).trim()
     }
 
     private fun executeCommand(normalized: String) {
         val command = clean(normalized)
+        if (command.isBlank()) {
+            waitingForCommand = true
+            scheduleListen(250)
+            return
+        }
         val audio = getSystemService(AUDIO_SERVICE) as AudioManager
-
-        // Phone controls are handled locally: they must not depend on Gemini or internet.
         when {
             hasAny(command, "volume up", "sound up", "आवाज़ बढ़ाओ", "आवाज बढ़ाओ", "वॉल्यूम बढ़ाओ", "વોલ્યુમ વધારો", "અવાજ વધારો", "volume vadhaaro", "volume badhao") -> {
                 audio.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_RAISE, AudioManager.FLAG_SHOW_UI)
-                speak("जी, आवाज़ बढ़ा दी।")
-                return
+                speak("जी, आवाज़ बढ़ा दी।"); return
             }
             hasAny(command, "volume down", "sound down", "आवाज़ कम करो", "आवाज कम करो", "वॉल्यूम कम करो", "વોલ્યુમ ઓછો કરો", "અવાજ ઓછો કરો", "volume ghatao", "volume kam karo") -> {
                 audio.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_LOWER, AudioManager.FLAG_SHOW_UI)
-                speak("जी, आवाज़ कम कर दी।")
-                return
+                speak("जी, आवाज़ कम कर दी।"); return
             }
             hasAny(command, "mute", "आवाज़ बंद", "साइलेंट", "મ્યૂટ", "અવાજ બંધ") -> {
                 audio.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_MUTE, AudioManager.FLAG_SHOW_UI)
-                speak("जी, मीडिया आवाज़ म्यूट कर दी।")
-                return
+                speak("जी, मीडिया आवाज़ म्यूट कर दी।"); return
             }
             hasAny(command, "unmute", "आवाज़ चालू", "म्यूट हटाओ", "અવાજ ચાલુ", "મ્યૂટ દૂર કરો") -> {
                 audio.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_UNMUTE, AudioManager.FLAG_SHOW_UI)
-                speak("जी, आवाज़ चालू कर दी।")
-                return
+                speak("जी, आवाज़ चालू कर दी।"); return
             }
             hasAny(command, "wifi settings", "wi fi settings", "वाईफाई सेटिंग", "वाई फाई सेटिंग", "વાઇફાઇ સેટિંગ") -> {
-                openSystemPage(Intent(Settings.ACTION_WIFI_SETTINGS), "वाई-फाई सेटिंग")
-                return
+                openSystemPage(Intent(Settings.ACTION_WIFI_SETTINGS), "वाई-फाई सेटिंग"); return
             }
             hasAny(command, "bluetooth settings", "ब्लूटूथ सेटिंग", "ब्लूटूथ खोलो", "બ્લૂટૂથ સેટિંગ") -> {
-                openSystemPage(Intent(Settings.ACTION_BLUETOOTH_SETTINGS), "ब्लूटूथ सेटिंग")
-                return
+                openSystemPage(Intent(Settings.ACTION_BLUETOOTH_SETTINGS), "ब्लूटूथ सेटिंग"); return
             }
             hasAny(command, "settings", "सेटिंग खोलो", "सेटिंग्स खोलो", "सेटिंग ओपन", "સેટિંગ્સ ખોલો") -> {
-                openSystemPage(Intent(Settings.ACTION_SETTINGS), "सेटिंग")
-                return
+                openSystemPage(Intent(Settings.ACTION_SETTINGS), "सेटिंग"); return
             }
             hasAny(command, "camera", "कैमरा", "કેમેરા") -> {
                 val camera = Intent(MediaStore.ACTION_IMAGE_CAPTURE).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 if (camera.resolveActivity(packageManager) != null) {
                     try { startActivity(camera); speak("जी, कैमरा खोल रही हूँ।") }
                     catch (_: Exception) { speak("फोन ने कैमरा खोलने से रोका।") }
-                } else speak("कैमरा ऐप नहीं मिला।")
+                } else speak("कैमरा ऐप नहीं मिला.")
                 return
             }
         }
@@ -279,12 +336,9 @@ class WakeWordService : Service(), TextToSpeech.OnInitListener {
             "messages" to listOf("messages", "sms", "મેસેજ", "સંદેશ", "मैसेज", "संदेश")
         )
         val packageNames = mapOf(
-            "youtube" to "com.google.android.youtube",
-            "whatsapp" to "com.whatsapp",
-            "instagram" to "com.instagram.android",
-            "chrome" to "com.android.chrome",
-            "maps" to "com.google.android.apps.maps",
-            "play store" to "com.android.vending"
+            "youtube" to "com.google.android.youtube", "whatsapp" to "com.whatsapp",
+            "instagram" to "com.instagram.android", "chrome" to "com.android.chrome",
+            "maps" to "com.google.android.apps.maps", "play store" to "com.android.vending"
         )
         val removable = listOf(
             "please", "open", "launch", "start", "show", "go to", "app", "khol", "kholo",
@@ -305,12 +359,11 @@ class WakeWordService : Service(), TextToSpeech.OnInitListener {
         if (packageName == null) packageName = findInstalledPackageBySpokenName(target)
 
         if (packageName.isNullOrBlank()) {
-            speak("जी, सोच रही हूँ।")
+            speak("जी, समझने की कोशिश कर रही हूँ।")
             MikashaAiClient.ask(normalized) { reply, error ->
                 handler.post {
                     if (!active) return@post
-                    if (!reply.isNullOrBlank()) speak(reply.take(900))
-                    else speak(error ?: "अभी जवाब नहीं मिल पाया।")
+                    speak(if (!reply.isNullOrBlank()) reply.take(900) else error ?: "अभी जवाब नहीं मिल पाया।")
                 }
             }
             return
@@ -326,9 +379,7 @@ class WakeWordService : Service(), TextToSpeech.OnInitListener {
             intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             startActivity(intent)
             speak("जी, $label खोल रही हूँ।")
-        } catch (_: Exception) {
-            speak("$label नहीं खुल सकी।")
-        }
+        } catch (_: Exception) { speak("$label नहीं खुल सकी।") }
     }
 
     private fun findInstalledPackage(hints: List<String>): String? {
@@ -361,15 +412,12 @@ class WakeWordService : Service(), TextToSpeech.OnInitListener {
         try {
             val launchIntent = packageManager.getLaunchIntentForPackage(packageName)
             if (launchIntent == null) {
-                speak("इस ऐप को खोलने का रास्ता नहीं मिला।")
-                return
+                speak("इस ऐप को खोलने का रास्ता नहीं मिला।"); return
             }
             launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
             startActivity(launchIntent)
             speak("जी, खोल रही हूँ।")
-        } catch (_: Exception) {
-            speak("फोन ने बैकग्राउंड से ऐप खोलना रोका।")
-        }
+        } catch (_: Exception) { speak("फोन ने बैकग्राउंड से ऐप खोलना रोका।") }
     }
 
     override fun onDestroy() {
@@ -377,6 +425,7 @@ class WakeWordService : Service(), TextToSpeech.OnInitListener {
         handler.removeCallbacksAndMessages(null)
         recognizer?.cancel()
         recognizer?.destroy()
+        recognizer = null
         tts?.stop()
         tts?.shutdown()
         if (wakeLock?.isHeld == true) wakeLock?.release()
