@@ -7,6 +7,9 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.media.AudioManager
+import android.provider.MediaStore
+import android.provider.Settings
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -217,15 +220,60 @@ class WakeWordService : Service(), TextToSpeech.OnInitListener {
     }
 
     private fun executeCommand(normalized: String) {
+        val command = clean(normalized)
+        val audio = getSystemService(AUDIO_SERVICE) as AudioManager
+
+        // Phone controls are handled locally: they must not depend on Gemini or internet.
+        when {
+            hasAny(command, "volume up", "sound up", "आवाज़ बढ़ाओ", "आवाज बढ़ाओ", "वॉल्यूम बढ़ाओ", "વોલ્યુમ વધારો", "અવાજ વધારો", "volume vadhaaro", "volume badhao") -> {
+                audio.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_RAISE, AudioManager.FLAG_SHOW_UI)
+                speak("जी, आवाज़ बढ़ा दी।")
+                return
+            }
+            hasAny(command, "volume down", "sound down", "आवाज़ कम करो", "आवाज कम करो", "वॉल्यूम कम करो", "વોલ્યુમ ઓછો કરો", "અવાજ ઓછો કરો", "volume ghatao", "volume kam karo") -> {
+                audio.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_LOWER, AudioManager.FLAG_SHOW_UI)
+                speak("जी, आवाज़ कम कर दी।")
+                return
+            }
+            hasAny(command, "mute", "आवाज़ बंद", "साइलेंट", "મ્યૂટ", "અવાજ બંધ") -> {
+                audio.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_MUTE, AudioManager.FLAG_SHOW_UI)
+                speak("जी, मीडिया आवाज़ म्यूट कर दी।")
+                return
+            }
+            hasAny(command, "unmute", "आवाज़ चालू", "म्यूट हटाओ", "અવાજ ચાલુ", "મ્યૂટ દૂર કરો") -> {
+                audio.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_UNMUTE, AudioManager.FLAG_SHOW_UI)
+                speak("जी, आवाज़ चालू कर दी।")
+                return
+            }
+            hasAny(command, "wifi settings", "wi fi settings", "वाईफाई सेटिंग", "वाई फाई सेटिंग", "વાઇફાઇ સેટિંગ") -> {
+                openSystemPage(Intent(Settings.ACTION_WIFI_SETTINGS), "वाई-फाई सेटिंग")
+                return
+            }
+            hasAny(command, "bluetooth settings", "ब्लूटूथ सेटिंग", "ब्लूटूथ खोलो", "બ્લૂટૂથ સેટિંગ") -> {
+                openSystemPage(Intent(Settings.ACTION_BLUETOOTH_SETTINGS), "ब्लूटूथ सेटिंग")
+                return
+            }
+            hasAny(command, "settings", "सेटिंग खोलो", "सेटिंग्स खोलो", "सेटिंग ओपन", "સેટિંગ્સ ખોલો") -> {
+                openSystemPage(Intent(Settings.ACTION_SETTINGS), "सेटिंग")
+                return
+            }
+            hasAny(command, "camera", "कैमरा", "કેમેરા") -> {
+                val camera = Intent(MediaStore.ACTION_IMAGE_CAPTURE).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                if (camera.resolveActivity(packageManager) != null) {
+                    try { startActivity(camera); speak("जी, कैमरा खोल रही हूँ।") }
+                    catch (_: Exception) { speak("फोन ने कैमरा खोलने से रोका।") }
+                } else speak("कैमरा ऐप नहीं मिला।")
+                return
+            }
+        }
+
         val aliases = linkedMapOf(
             "youtube" to listOf("youtube", "you tube", "યુટ્યુબ", "યુ ટ્યુબ", "यूट्यूब", "यु ट्यूब"),
             "whatsapp" to listOf("whatsapp", "વોટ્સએપ", "વોટ્સ એપ", "व्हाट्सएप", "व्हाट्स ऐप", "व्हाट्स अप"),
             "instagram" to listOf("instagram", "ઇન્સ્ટાગ્રામ", "इंस्टाग्राम"),
             "chrome" to listOf("chrome", "ક્રોમ", "क्रोम"),
-            "camera" to listOf("camera", "કેમેરા", "कैमरा"),
             "phone" to listOf("phone", "dialer", "ફોન", "फोन", "કોલ", "कॉल"),
             "maps" to listOf("maps", "google maps", "મેપ્સ", "નકશા", "मैप्स", "गूगल मैप"),
-            "settings" to listOf("settings", "સેટિંગ્સ", "सेटिंग", "सेटिंग्स"),
             "gallery" to listOf("gallery", "photos", "ગેલેરી", "ફોટોઝ", "गैलरी", "फोटो"),
             "play store" to listOf("play store", "પ્લે સ્ટોર", "प्ले स्टोर"),
             "messages" to listOf("messages", "sms", "મેસેજ", "સંદેશ", "मैसेज", "संदेश")
@@ -238,41 +286,49 @@ class WakeWordService : Service(), TextToSpeech.OnInitListener {
             "maps" to "com.google.android.apps.maps",
             "play store" to "com.android.vending"
         )
-        val verbWords = listOf(
+        val removable = listOf(
             "please", "open", "launch", "start", "show", "go to", "app", "khol", "kholo",
             "khol do", "chalu karo", "chalu kar", "open karo", "ખોલો", "ખોલ", "દેખાડો",
-            "उघाडो", "खोलो", "खोल", "खोल दो", "चालू करो", "चालू कर", "ओपन करो",
-            "दिखाओ", "शुरू करो", "कर दो", "करो", "जरा"
+            "खोलो", "खोल", "खोल दो", "चालू करो", "चालू कर", "ओपन करो", "दिखाओ", "शुरू करो", "जरा"
         )
-        var target = normalized
-        verbWords.sortedByDescending { it.length }.forEach { target = target.replace(clean(it), " ") }
+        var target = command
+        removable.sortedByDescending { it.length }.forEach { target = target.replace(clean(it), " ") }
         target = target.replace(Regex("\\s+"), " ").trim()
         val matched = aliases.entries.firstOrNull { (_, words) ->
-            words.any { target.contains(clean(it)) || normalized == clean(it) }
+            words.any { target.contains(clean(it)) || command == clean(it) }
         }?.key
 
         var packageName: String? = matched?.let { packageNames[it] }
-        if (matched == "camera") packageName = findInstalledPackage(listOf("camera"))
         if (matched == "phone") packageName = findInstalledPackage(listOf("dialer", "phone"))
-        if (matched == "settings") packageName = "com.android.settings"
         if (matched == "gallery") packageName = findInstalledPackage(listOf("gallery", "photos"))
         if (matched == "messages") packageName = findInstalledPackage(listOf("messaging", "messages"))
         if (packageName == null) packageName = findInstalledPackageBySpokenName(target)
+
         if (packageName.isNullOrBlank()) {
             speak("जी, सोच रही हूँ।")
             MikashaAiClient.ask(normalized) { reply, error ->
                 handler.post {
                     if (!active) return@post
-                    if (!reply.isNullOrBlank()) {
-                        speak(reply.take(900))
-                    } else {
-                        speak(error ?: "अभी जवाब नहीं मिल पाया।")
-                    }
+                    if (!reply.isNullOrBlank()) speak(reply.take(900))
+                    else speak(error ?: "अभी जवाब नहीं मिल पाया।")
                 }
             }
             return
         }
         launchApplication(packageName)
+    }
+
+    private fun hasAny(command: String, vararg phrases: String): Boolean =
+        phrases.any { command.contains(clean(it)) }
+
+    private fun openSystemPage(intent: Intent, label: String) {
+        try {
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            startActivity(intent)
+            speak("जी, $label खोल रही हूँ।")
+        } catch (_: Exception) {
+            speak("$label नहीं खुल सकी।")
+        }
     }
 
     private fun findInstalledPackage(hints: List<String>): String? {
