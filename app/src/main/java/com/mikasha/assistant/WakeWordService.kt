@@ -7,16 +7,18 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.media.AudioManager
+import android.media.ToneGenerator
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.PowerManager
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
-import java.text.Normalizer
 import java.util.Locale
 
 class WakeWordService : Service(), TextToSpeech.OnInitListener {
@@ -26,7 +28,6 @@ class WakeWordService : Service(), TextToSpeech.OnInitListener {
         const val EXTRA_LANGUAGE = "recognition_language"
         private const val CHANNEL = "mikasha_voice"
         private const val NOTIFICATION_ID = 701
-        private const val LAUNCH_NOTIFICATION_ID = 702
     }
 
     private val handler = Handler(Looper.getMainLooper())
@@ -38,22 +39,34 @@ class WakeWordService : Service(), TextToSpeech.OnInitListener {
     private var language = "hi-IN"
     private var languageIndex = 0
     private val recognitionLanguages = listOf("hi-IN", "gu-IN", "en-IN")
+    private var wakeLock: PowerManager.WakeLock? = null
+    private var chime: ToneGenerator? = null
 
     override fun onCreate() {
         super.onCreate()
         tts = TextToSpeech(this, this)
+        chime = ToneGenerator(AudioManager.STREAM_NOTIFICATION, 72)
         createChannel()
     }
 
     override fun onInit(status: Int) {
         ttsReady = status == TextToSpeech.SUCCESS
         if (ttsReady) {
-            tts?.setLanguage(Locale.forLanguageTag(language))
-            val voice = tts?.voices?.firstOrNull {
-                it.locale.language == Locale.forLanguageTag(language).language &&
-                    it.name.contains("female", true)
+            val preferred = Locale.forLanguageTag(language)
+            val result = tts?.setLanguage(preferred)
+            val voices = tts?.voices.orEmpty()
+            val voice = voices.firstOrNull {
+                it.locale.language == preferred.language &&
+                    (it.name.contains("female", true) || it.name.contains("woman", true)) &&
+                    !it.isNetworkConnectionRequired
+            } ?: voices.firstOrNull {
+                it.locale.language == "en" &&
+                    (it.name.contains("female", true) || it.name.contains("woman", true)) &&
+                    !it.isNetworkConnectionRequired
             }
             if (voice != null) tts?.voice = voice
+            tts?.setPitch(0.94f)
+            tts?.setSpeechRate(0.94f)
         }
     }
 
@@ -67,17 +80,29 @@ class WakeWordService : Service(), TextToSpeech.OnInitListener {
                 stopSelf()
                 return START_NOT_STICKY
             }
-            ACTION_START -> {
-                language = intent.getStringExtra(EXTRA_LANGUAGE) ?: "hi-IN"
+            ACTION_START, null -> {
+                language = intent?.getStringExtra(EXTRA_LANGUAGE) ?: language
                 languageIndex = recognitionLanguages.indexOf(language).coerceAtLeast(0)
                 startForeground(NOTIFICATION_ID, notification())
                 active = true
                 waitingForCommand = false
-                speak("MIKASHA सुन रही है। हिंदी, गुजराती या अंग्रेज़ी में बोलें।")
-                scheduleListen(700)
+                acquireWakeLock()
+                scheduleListen(900)
             }
         }
         return START_STICKY
+    }
+
+    private fun acquireWakeLock() {
+        try {
+            val pm = getSystemService(POWER_SERVICE) as PowerManager
+            if (wakeLock?.isHeld != true) {
+                wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "MIKASHA:VoiceWakeLock").apply {
+                    setReferenceCounted(false)
+                    acquire()
+                }
+            }
+        } catch (_: Exception) { }
     }
 
     private fun createChannel() {
@@ -85,7 +110,7 @@ class WakeWordService : Service(), TextToSpeech.OnInitListener {
             val manager = getSystemService(NotificationManager::class.java)
             manager.createNotificationChannel(
                 NotificationChannel(CHANNEL, "MIKASHA Voice", NotificationManager.IMPORTANCE_LOW).apply {
-                    description = "MIKASHA voice listening status and app launch actions"
+                    description = "MIKASHA की लगातार वॉइस वेक सेवा"
                 }
             )
         }
@@ -96,22 +121,24 @@ class WakeWordService : Service(), TextToSpeech.OnInitListener {
             this, 1, Intent(this, MainActivity::class.java),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
-        val stop = PendingIntent.getService(
-            this, 2, Intent(this, WakeWordService::class.java).setAction(ACTION_STOP),
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
         val builder = if (Build.VERSION.SDK_INT >= 26) Notification.Builder(this, CHANNEL) else Notification.Builder(this)
         return builder.setSmallIcon(android.R.drawable.ic_btn_speak_now)
-            .setContentTitle("MIKASHA सुन रही है")
-            .setContentText("ऐप का नाम बोलें • बंद करने के लिए Stop")
+            .setContentTitle("MIKASHA सक्रिय है")
+            .setContentText("“MIKASHA” कहें, फिर आदेश बोलें")
             .setContentIntent(open)
-            .addAction(android.R.drawable.ic_media_pause, "Stop", stop)
             .setOngoing(true)
             .build()
     }
 
     private fun speak(text: String) {
         if (ttsReady) tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "mikasha_voice")
+    }
+
+    private fun playWakeChime() {
+        try {
+            chime?.startTone(ToneGenerator.TONE_PROP_BEEP2, 110)
+            handler.postDelayed({ chime?.startTone(ToneGenerator.TONE_PROP_BEEP2, 110) }, 190)
+        } catch (_: Exception) { }
     }
 
     private fun scheduleListen(delay: Long = 500) {
@@ -123,7 +150,6 @@ class WakeWordService : Service(), TextToSpeech.OnInitListener {
     private fun listenOnce() {
         if (!active) return
         if (!SpeechRecognizer.isRecognitionAvailable(this)) {
-            speak("इस फोन में स्पीच रिकग्निशन उपलब्ध नहीं है। Google Speech Services चालू करें।")
             scheduleListen(3000)
             return
         }
@@ -137,14 +163,29 @@ class WakeWordService : Service(), TextToSpeech.OnInitListener {
                 override fun onBufferReceived(buffer: ByteArray?) {}
                 override fun onEndOfSpeech() {}
                 override fun onError(error: Int) {
-                    languageIndex = (languageIndex + 1) % recognitionLanguages.size
-                    scheduleListen(450)
+                    if (active) {
+                        if (waitingForCommand) {
+                            waitingForCommand = false
+                            speak("आदेश सुनाई नहीं दिया। फिर से MIKASHA कहें।")
+                        }
+                        languageIndex = (languageIndex + 1) % recognitionLanguages.size
+                        scheduleListen(650)
+                    }
                 }
                 override fun onResults(results: Bundle?) {
+                    if (!active) return
                     val phrase = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull().orEmpty()
-                    if (phrase.isNotBlank()) processPhrase(phrase)
-                    languageIndex = (languageIndex + 1) % recognitionLanguages.size
-                    scheduleListen(500)
+                    if (phrase.isNotBlank()) {
+                        if (waitingForCommand) {
+                            waitingForCommand = false
+                            executeCommand(clean(phrase))
+                            scheduleListen(1000)
+                        } else {
+                            detectWakeWord(phrase)
+                        }
+                    } else {
+                        scheduleListen(500)
+                    }
                 }
                 override fun onPartialResults(partialResults: Bundle?) {}
                 override fun onEvent(eventType: Int, params: Bundle?) {}
@@ -154,8 +195,9 @@ class WakeWordService : Service(), TextToSpeech.OnInitListener {
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE, selectedLanguage)
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, selectedLanguage)
-                putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 5)
+                putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 4)
                 putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, false)
+                putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, packageName)
             }
             recognizer?.startListening(request)
         } catch (_: Exception) {
@@ -164,13 +206,12 @@ class WakeWordService : Service(), TextToSpeech.OnInitListener {
         }
     }
 
-    // Keep Indic vowel signs and virama: stripping Unicode combining marks breaks Hindi/Gujarati.
     private fun clean(value: String): String =
         value.lowercase(Locale.ROOT)
             .replace(Regex("[^\\p{L}\\p{M}\\p{N} ]"), " ")
             .replace(Regex("\\s+"), " ").trim()
 
-    private fun processPhrase(raw: String) {
+    private fun detectWakeWord(raw: String) {
         val phrase = clean(raw)
         val wakeWords = listOf(
             "hey mikasha", "hello mikasha", "ok mikasha", "okay mikasha", "hey mikasa",
@@ -178,26 +219,16 @@ class WakeWordService : Service(), TextToSpeech.OnInitListener {
             "હે મિકાશા", "હેલો મિકાશા", "ઓકે મિકાશા", "મિકાશા", "મિકાસા",
             "mikasha", "mikasa"
         )
-        val foundWake = wakeWords.map { clean(it) }.firstOrNull { phrase.contains(it) }
-        if (foundWake != null) {
-            val afterWake = phrase.substringAfter(foundWake).trim()
-            if (afterWake.isBlank()) {
-                waitingForCommand = true
-                speak("હા, બોલો. / हाँ, बोलिए।")
-                return
-            }
-            waitingForCommand = false
-            executeCommand(afterWake)
-            return
+        if (wakeWords.any { phrase.contains(clean(it)) }) {
+            waitingForCommand = true
+            playWakeChime()
+            scheduleListen(500)
+        } else {
+            scheduleListen(350)
         }
-        // While the user has explicitly enabled listening, also accept direct commands
-        // such as "YouTube kholo" without requiring a wake word every time.
-        waitingForCommand = false
-        executeCommand(phrase)
     }
 
-    private fun executeCommand(phrase: String) {
-        val normalized = clean(phrase)
+    private fun executeCommand(normalized: String) {
         val aliases = linkedMapOf(
             "youtube" to listOf("youtube", "you tube", "યુટ્યુબ", "યુ ટ્યુબ", "यूट्यूब", "यु ट्यूब"),
             "whatsapp" to listOf("whatsapp", "વોટ્સએપ", "વોટ્સ એપ", "व्हाट्सएप", "व्हाट्स ऐप", "व्हाट्स अप"),
@@ -221,14 +252,13 @@ class WakeWordService : Service(), TextToSpeech.OnInitListener {
         )
         val verbWords = listOf(
             "please", "open", "launch", "start", "show", "go to", "app", "khol", "kholo",
-            "khol do", "chalu karo", "chalu kar", "open karo", "kholo ne", "શરૂ કરો",
-            "ચાલુ કરો", "ખોલો", "ખોલ", "દેખાડો", "ઉઘાડો", "खोलो", "खोल", "खोल दो",
-            "चालू करो", "चालू कर", "ओपन करो", "दिखाओ", "शुरू करो", "कर दो", "करो", "जरा"
+            "khol do", "chalu karo", "chalu kar", "open karo", "ખોલો", "ખોલ", "દેખાડો",
+            "उघाडो", "खोलो", "खोल", "खोल दो", "चालू करो", "चालू कर", "ओपन करो",
+            "दिखाओ", "शुरू करो", "कर दो", "करो", "जरा"
         )
         var target = normalized
         verbWords.sortedByDescending { it.length }.forEach { target = target.replace(clean(it), " ") }
         target = target.replace(Regex("\\s+"), " ").trim()
-
         val matched = aliases.entries.firstOrNull { (_, words) ->
             words.any { target.contains(clean(it)) || normalized == clean(it) }
         }?.key
@@ -239,12 +269,9 @@ class WakeWordService : Service(), TextToSpeech.OnInitListener {
         if (matched == "settings") packageName = "com.android.settings"
         if (matched == "gallery") packageName = findInstalledPackage(listOf("gallery", "photos"))
         if (matched == "messages") packageName = findInstalledPackage(listOf("messaging", "messages"))
-
-        if (packageName == null) {
-            packageName = findInstalledPackageBySpokenName(target)
-        }
+        if (packageName == null) packageName = findInstalledPackageBySpokenName(target)
         if (packageName.isNullOrBlank()) {
-            speak("यह ऐप नहीं मिली। ऐप का नाम साफ़ बोलें।")
+            speak("यह ऐप नहीं मिली। फिर से MIKASHA कहकर ऐप का नाम बोलें।")
             return
         }
         launchApplication(packageName)
@@ -285,28 +312,10 @@ class WakeWordService : Service(), TextToSpeech.OnInitListener {
             }
             launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
             startActivity(launchIntent)
-            speak("ऐप खोल रही हूँ।")
+            speak("जी, खोल रही हूँ।")
         } catch (_: Exception) {
-            showLaunchNotification(packageName)
-            speak("फोन ने बैकग्राउंड से ऐप खोलने की अनुमति नहीं दी। नोटिफिकेशन पर टैप करें।")
+            speak("फोन ने बैकग्राउंड से ऐप खोलना रोका।")
         }
-    }
-
-    private fun showLaunchNotification(packageName: String) {
-        val launchIntent = packageManager.getLaunchIntentForPackage(packageName) ?: return
-        launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
-        val pending = PendingIntent.getActivity(
-            this, packageName.hashCode(), launchIntent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-        val builder = if (Build.VERSION.SDK_INT >= 26) Notification.Builder(this, CHANNEL) else Notification.Builder(this)
-        val notification = builder.setSmallIcon(android.R.drawable.ic_dialog_info)
-            .setContentTitle("MIKASHA: ऐप खोलने के लिए टैप करें")
-            .setContentText(packageName)
-            .setContentIntent(pending)
-            .setAutoCancel(true)
-            .build()
-        getSystemService(NotificationManager::class.java).notify(LAUNCH_NOTIFICATION_ID, notification)
     }
 
     override fun onDestroy() {
@@ -316,6 +325,8 @@ class WakeWordService : Service(), TextToSpeech.OnInitListener {
         recognizer?.destroy()
         tts?.stop()
         tts?.shutdown()
+        chime?.release()
+        if (wakeLock?.isHeld == true) wakeLock?.release()
         super.onDestroy()
     }
 
