@@ -173,11 +173,9 @@ class WakeWordService : Service(), TextToSpeech.OnInitListener {
     private fun ensureRecognizer(): Boolean {
         if (recognizer != null) return true
         if (!SpeechRecognizer.isRecognitionAvailable(this)) return false
-        recognizer = if (Build.VERSION.SDK_INT >= 31 && SpeechRecognizer.isOnDeviceRecognitionAvailable(this)) {
-            SpeechRecognizer.createOnDeviceSpeechRecognizer(this)
-        } else {
-            SpeechRecognizer.createSpeechRecognizer(this)
-        }
+        // Use Android's selected speech provider (normally Google Speech Services).
+        // On-device service availability does not guarantee that Hindi language data is installed.
+        recognizer = SpeechRecognizer.createSpeechRecognizer(this)
         recognizer?.setRecognitionListener(object : RecognitionListener {
             override fun onReadyForSpeech(params: Bundle?) { listening = true }
             override fun onBeginningOfSpeech() {}
@@ -188,12 +186,11 @@ class WakeWordService : Service(), TextToSpeech.OnInitListener {
                 listening = false
                 if (!active) return
                 // No-match and timeout are normal during hands-free wake-word waiting.
-                if (error == SpeechRecognizer.ERROR_CLIENT ||
-                    error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY ||
-                    error == SpeechRecognizer.ERROR_SERVER) {
-                    try {
-                        recognizer?.destroy()
-                    } catch (_: Exception) { }
+                if (error != SpeechRecognizer.ERROR_NO_MATCH &&
+                    error != SpeechRecognizer.ERROR_SPEECH_TIMEOUT) {
+                    // Recover from missing language packs, audio/provider failures and busy recognizers.
+                    try { recognizer?.cancel() } catch (_: Exception) { }
+                    try { recognizer?.destroy() } catch (_: Exception) { }
                     recognizer = null
                     consecutiveErrors++
                 }
@@ -252,6 +249,7 @@ class WakeWordService : Service(), TextToSpeech.OnInitListener {
                 putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1200L)
                 putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 800L)
             }
+            listening = true
             recognizer?.startListening(request)
         } catch (_: Exception) {
             listening = false
