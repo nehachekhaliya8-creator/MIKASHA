@@ -156,10 +156,6 @@ class WakeWordService : Service(), TextToSpeech.OnInitListener {
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, selectedLanguage)
                 putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 5)
                 putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, false)
-                if (Build.VERSION.SDK_INT >= 34) {
-                    putExtra(RecognizerIntent.EXTRA_LANGUAGE_DETECTION_ALLOWED, true)
-                    putExtra(RecognizerIntent.EXTRA_LANGUAGE_SWITCHING_ALLOWED, true)
-                }
             }
             recognizer?.startListening(request)
         } catch (_: Exception) {
