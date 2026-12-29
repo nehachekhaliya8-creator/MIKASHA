@@ -7,8 +7,8 @@
     <application
         android:theme="@android:style/Theme.Material.NoActionBar"
         android:label="MIKASHA"
-        android:icon="@mipmap/ic_launcher"
-        android:roundIcon="@mipmap/ic_launcher"
+        android:icon="@drawable/ic_mikasha"
+        android:roundIcon="@drawable/ic_mikasha"
         android:allowBackup="false"
         android:supportsRtl="true">
         <activity
