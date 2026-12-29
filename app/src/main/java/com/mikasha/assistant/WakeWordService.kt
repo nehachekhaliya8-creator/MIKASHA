@@ -135,7 +135,7 @@ class WakeWordService : Service(), TextToSpeech.OnInitListener {
 
     private fun processPhrase(raw: String) {
         val phrase = clean(raw)
-        val wakeWords = listOf("mikasha", "mikasa", "મિકાશા", "મિકાસા", "मिकाशा", "मिका शा", "मिका सा")
+        val wakeWords = listOf("hey mikasha", "hello mikasha", "ok mikasha", "okay mikasha", "hey mikasa", "हे मिकाशा", "हेलो मिकाशा", "ओके मिकाशा", "હે મિકાશા", "હેલો મિકાશા", "ઓકે મિકાશા", "મિકાશા", "મિકાસા", "मिकाशा", "मिका शा", "मिका सा", "mikasha", "mikasa")
         val wakeAt = wakeWords.map { phrase.indexOf(clean(it)) }.filter { it >= 0 }.minOrNull()
         if (!waitingForCommand) {
             if (wakeAt == null) return
