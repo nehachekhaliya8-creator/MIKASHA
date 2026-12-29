@@ -259,7 +259,17 @@ class WakeWordService : Service(), TextToSpeech.OnInitListener {
         if (matched == "messages") packageName = findInstalledPackage(listOf("messaging", "messages"))
         if (packageName == null) packageName = findInstalledPackageBySpokenName(target)
         if (packageName.isNullOrBlank()) {
-            speak("यह ऐप नहीं मिली। फिर से MIKASHA कहकर ऐप का नाम बोलें।")
+            speak("जी, सोच रही हूँ।")
+            MikashaAiClient.ask(normalized) { reply, error ->
+                handler.post {
+                    if (!active) return@post
+                    if (!reply.isNullOrBlank()) {
+                        speak(reply.take(900))
+                    } else {
+                        speak(error ?: "अभी जवाब नहीं मिल पाया।")
+                    }
+                }
+            }
             return
         }
         launchApplication(packageName)
