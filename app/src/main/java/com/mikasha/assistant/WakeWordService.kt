@@ -164,10 +164,10 @@ class WakeWordService : Service(), TextToSpeech.OnInitListener {
         }
     }
 
+    // Keep Indic vowel signs and virama: stripping Unicode combining marks breaks Hindi/Gujarati.
     private fun clean(value: String): String =
-        Normalizer.normalize(value.lowercase(Locale.ROOT), Normalizer.Form.NFD)
-            .replace(Regex("\\p{Mn}+"), "")
-            .replace(Regex("[^\\p{L}\\p{N} ]"), " ")
+        value.lowercase(Locale.ROOT)
+            .replace(Regex("[^\\p{L}\\p{M}\\p{N} ]"), " ")
             .replace(Regex("\\s+"), " ").trim()
 
     private fun processPhrase(raw: String) {
@@ -179,11 +179,10 @@ class WakeWordService : Service(), TextToSpeech.OnInitListener {
             "mikasha", "mikasa"
         )
         val foundWake = wakeWords.map { clean(it) }.firstOrNull { phrase.contains(it) }
-        if (!waitingForCommand) {
-            if (foundWake == null) return
+        if (foundWake != null) {
             val afterWake = phrase.substringAfter(foundWake).trim()
-            waitingForCommand = true
             if (afterWake.isBlank()) {
+                waitingForCommand = true
                 speak("હા, બોલો. / हाँ, बोलिए।")
                 return
             }
@@ -191,6 +190,8 @@ class WakeWordService : Service(), TextToSpeech.OnInitListener {
             executeCommand(afterWake)
             return
         }
+        // While the user has explicitly enabled listening, also accept direct commands
+        // such as "YouTube kholo" without requiring a wake word every time.
         waitingForCommand = false
         executeCommand(phrase)
     }
